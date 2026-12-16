@@ -24,7 +24,6 @@ import (
 	"log/slog"
 	"net/http"
 	"runtime"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -61,8 +60,8 @@ type Options struct {
 	// StreamConcurrency limits Connect streams independently. Non-positive
 	// values use GOMAXPROCS or 8, whichever is larger.
 	StreamConcurrency int
-	// UnaryTimeout limits Connect unary RPCs, including request reads.
-	// Non-positive values disable the timeout.
+	// UnaryTimeout limits Connect unary RPCs, from reading the request to
+	// sending the response. Non-positive values disable the timeout.
 	UnaryTimeout time.Duration
 	// StreamIdleTimeout limits the time between messages on a Connect stream.
 	// Non-positive values disable the timeout.
@@ -341,50 +340,6 @@ func (api *API) serviceDescriptors() []serviceDescriptor {
 	)
 }
 
-type rpcLifecycle struct {
-	started      time.Time
-	cancel       context.CancelCauseFunc
-	writeTimeout time.Duration
-	controller   *http.ResponseController
-	mutex        sync.Mutex
-	finished     bool
-	decoded      atomic.Bool
-}
-
-func (l *rpcLifecycle) terminate(cause error) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	if l.finished {
-		return
-	}
-	l.cancel(cause)
-	if l.controller == nil {
-		return
-	}
-	now := time.Now()
-	if !l.decoded.Load() {
-		_ = l.controller.SetReadDeadline(now)
-	}
-	if l.writeTimeout > 0 {
-		_ = l.controller.SetWriteDeadline(now.Add(l.writeTimeout))
-	}
-}
-
-func (l *rpcLifecycle) setReadDeadline(deadline time.Time) {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	if l.finished || l.controller == nil {
-		return
-	}
-	_ = l.controller.SetReadDeadline(deadline)
-}
-
-func (l *rpcLifecycle) stop() {
-	l.mutex.Lock()
-	defer l.mutex.Unlock()
-	l.finished = true
-}
-
 type streamStateContextKey struct{}
 
 // streamState enforces the idle timeout and the lifetime of a stream with
@@ -454,16 +409,9 @@ func (c *deadlineConn) Send(message any) error {
 
 type unaryRequestStateContextKey struct{}
 
-type unaryTimeoutError struct{}
-
-func (unaryTimeoutError) Error() string {
-	return "configured Connect unary timeout expired"
-}
-
 type unaryRequestState struct {
-	started   time.Time
-	lifecycle *rpcLifecycle
-	observed  atomic.Bool
+	started  time.Time
+	observed atomic.Bool
 }
 
 func withUnaryRequestState(ctx context.Context, state *unaryRequestState) context.Context {
@@ -525,12 +473,26 @@ func (i *admissionInterceptor) enter(desc procedureDescriptor) (func(), error) {
 	}
 }
 
-func (i *admissionInterceptor) observe(desc procedureDescriptor, started time.Time, err error) {
-	outcome := "ok"
-	if err != nil {
-		outcome = connect.CodeOf(err).String()
+// outcome is the code connect-go sends for err. It maps raw context errors
+// itself, which connect.CodeOf does not.
+func outcome(err error) string {
+	var connectErr *connect.Error
+	switch {
+	case err == nil:
+		return "ok"
+	case errors.As(err, &connectErr):
+		return connectErr.Code().String()
+	case errors.Is(err, context.Canceled):
+		return connect.CodeCanceled.String()
+	case errors.Is(err, context.DeadlineExceeded):
+		return connect.CodeDeadlineExceeded.String()
+	default:
+		return connect.CodeUnknown.String()
 	}
-	labels := prometheus.Labels{"service": desc.service, "procedure": desc.procedure, "outcome": outcome}
+}
+
+func (i *admissionInterceptor) observe(desc procedureDescriptor, started time.Time, err error) {
+	labels := prometheus.Labels{"service": desc.service, "procedure": desc.procedure, "outcome": outcome(err)}
 	if desc.streamType == connect.StreamTypeUnary {
 		i.metrics.unaryDuration.With(labels).Observe(time.Since(started).Seconds())
 		return
@@ -549,38 +511,29 @@ func (i *admissionInterceptor) observeStream(desc procedureDescriptor, state *st
 	state.observed.Store(true)
 }
 
+// internalError returns context errors unchanged, connect-go sends them as
+// canceled or deadline_exceeded.
 func internalError(ctx context.Context, logger *slog.Logger, message string, cause error) error {
 	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
-		return normalizeContextError(ctx, cause)
+		return cause
 	}
 	logger.ErrorContext(ctx, message, "err", cause)
 	return connect.NewError(connect.CodeInternal, errors.New(message))
 }
 
-func normalizeContextError(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
-	if connect.CodeOf(err) != connect.CodeUnknown {
+// errorBeforeHandler is the error recorded for an RPC that ended before the
+// interceptors ran, such as one whose request failed to decode.
+func errorBeforeHandler(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cause := context.Cause(ctx)
-	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(cause, context.DeadlineExceeded), errors.Is(cause, unaryTimeoutError{}):
-		return connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
-	case errors.Is(err, context.Canceled), errors.Is(cause, context.Canceled):
-		return connect.NewError(connect.CodeCanceled, context.Canceled)
-	default:
-		return err
-	}
+	return errors.New("rpc ended before handler execution")
 }
 
 func (i *admissionInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFunc {
 	return func(ctx context.Context, req connect.AnyRequest) (connect.AnyResponse, error) {
 		desc := i.descriptor(req.Spec().Procedure)
 		state := unaryRequestStateFromContext(ctx)
-		state.lifecycle.decoded.Store(true)
-		state.lifecycle.setReadDeadline(time.Time{})
 		var response connect.AnyResponse
 		err := ctx.Err()
 		if err == nil {
@@ -594,7 +547,6 @@ func (i *admissionInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFu
 		} else if response != nil {
 			response.Header().Set("Cache-Control", "no-store")
 		}
-		err = normalizeContextError(ctx, err)
 		i.observe(desc, state.started, err)
 		state.observed.Store(true)
 		return response, err
@@ -603,40 +555,6 @@ func (i *admissionInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFu
 
 func (i *admissionInterceptor) WrapStreamingClient(next connect.StreamingClientFunc) connect.StreamingClientFunc {
 	return next
-}
-
-func (i *admissionInterceptor) unaryContext(ctx context.Context, controller *http.ResponseController) (context.Context, *rpcLifecycle, func()) {
-	baseCtx, cancel := context.WithCancelCause(ctx)
-	lifecycle := &rpcLifecycle{
-		started:      time.Now(),
-		cancel:       cancel,
-		writeTimeout: i.unaryTimeout,
-		controller:   controller,
-	}
-	unaryCtx := baseCtx
-	var timeoutCancel context.CancelFunc
-	var stopTimeout func() bool
-	if i.unaryTimeout > 0 {
-		unaryCtx, timeoutCancel = context.WithTimeoutCause(baseCtx, i.unaryTimeout, unaryTimeoutError{})
-		stopTimeout = context.AfterFunc(unaryCtx, func() {
-			if errors.Is(context.Cause(unaryCtx), unaryTimeoutError{}) {
-				lifecycle.terminate(unaryTimeoutError{})
-			}
-		})
-		if deadline, ok := unaryCtx.Deadline(); ok {
-			lifecycle.setReadDeadline(deadline)
-		}
-	}
-	return unaryCtx, lifecycle, func() {
-		if stopTimeout != nil {
-			stopTimeout()
-		}
-		lifecycle.stop()
-		if timeoutCancel != nil {
-			timeoutCancel()
-		}
-		cancel(context.Canceled)
-	}
 }
 
 // streamContext puts the lifetime on the context as well, which ends handlers
@@ -669,7 +587,7 @@ func (i *admissionInterceptor) WrapStreamingHandler(next connect.StreamingHandle
 		if state.idle > 0 && state.controller != nil {
 			conn = &deadlineConn{StreamingHandlerConn: conn, state: state}
 		}
-		err := normalizeContextError(ctx, next(ctx, conn))
+		err := next(ctx, conn)
 		i.observeStream(desc, state, err)
 		return err
 	}
@@ -757,32 +675,41 @@ func (api *API) controlHandler(next http.Handler, errorWriter *connect.ErrorWrit
 			defer state.clear()
 			defer func() {
 				if !state.observed.Load() {
-					api.admission.observeStream(desc, state, normalizeContextError(ctx, errors.New("rpc ended before handler execution")))
+					api.admission.observeStream(desc, state, errorBeforeHandler(ctx))
 				}
 			}()
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 
-		ctx, lifecycle, cleanup := api.admission.unaryContext(ctx, controller)
-		defer cleanup()
-
-		state := &unaryRequestState{started: lifecycle.started, lifecycle: lifecycle}
+		state := &unaryRequestState{started: time.Now()}
+		// The timeout includes sending the response. connect-go applies the
+		// client's timeout to a child of this context, so the shorter one wins.
+		if api.admission.unaryTimeout > 0 {
+			deadline := state.started.Add(api.admission.unaryTimeout)
+			var cancelTimeout context.CancelFunc
+			ctx, cancelTimeout = context.WithDeadline(ctx, deadline)
+			defer cancelTimeout()
+			_ = controller.SetReadDeadline(deadline)
+			_ = controller.SetWriteDeadline(deadline)
+			// The end of the response, such as the final HTTP/1 chunk or the
+			// HTTP/2 trailers, is written by net/http after the handler
+			// returns, and a deadline about to expire would cut it off.
+			defer func() {
+				_ = controller.SetReadDeadline(time.Time{})
+				_ = controller.SetWriteDeadline(time.Time{})
+			}()
+			// A parent deadline that expired first ends the RPC before this one.
+			defer func() {
+				if !time.Now().Before(deadline) {
+					api.admission.metrics.unaryDeadlines.With(prometheus.Labels{"service": desc.service, "procedure": desc.procedure}).Inc()
+				}
+			}()
+		}
 		ctx = withUnaryRequestState(ctx, state)
 		defer func() {
 			if !state.observed.Load() {
-				err := normalizeContextError(ctx, errors.New("rpc ended before handler execution"))
-				api.admission.observe(desc, state.started, err)
-			}
-		}()
-		defer func() {
-			if errors.Is(context.Cause(ctx), unaryTimeoutError{}) {
-				api.admission.metrics.unaryDeadlines.With(prometheus.Labels{"service": desc.service, "procedure": desc.procedure}).Inc()
-			}
-		}()
-		defer func() {
-			if ctx.Err() == nil {
-				lifecycle.setReadDeadline(time.Time{})
+				api.admission.observe(desc, state.started, errorBeforeHandler(ctx))
 			}
 		}()
 

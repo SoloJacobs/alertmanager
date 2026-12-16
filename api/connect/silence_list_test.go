@@ -320,23 +320,30 @@ func TestListSilencesParamsRejectsUnknownState(t *testing.T) {
 
 func TestListSilencesContextErrors(t *testing.T) {
 	t.Parallel()
+	// connect-go sends both as their own codes.
 	for _, tc := range []struct {
-		name  string
-		cause error
-		code  connect.Code
+		name string
+		done func(context.Context) context.Context
+		want error
 	}{
-		{"canceled", context.Canceled, connect.CodeCanceled},
-		{"deadline exceeded", context.DeadlineExceeded, connect.CodeDeadlineExceeded},
+		{"canceled", func(ctx context.Context) context.Context {
+			ctx, cancel := context.WithCancel(ctx)
+			cancel()
+			return ctx
+		}, context.Canceled},
+		{"deadline exceeded", func(ctx context.Context) context.Context {
+			ctx, cancel := context.WithDeadline(ctx, time.Time{})
+			t.Cleanup(cancel)
+			return ctx
+		}, context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api := newSilenceListAPI(t)
 			var logs bytes.Buffer
 			api.logger = slog.New(slog.NewTextHandler(&logs, nil))
-			ctx, cancel := context.WithCancelCause(t.Context())
-			cancel(tc.cause)
-			_, err := api.ListSilences(ctx, connect.NewRequest(&silencev3alpha.ListSilencesRequest{}))
-			require.Equal(t, tc.code, connect.CodeOf(err))
+			_, err := api.ListSilences(tc.done(t.Context()), connect.NewRequest(&silencev3alpha.ListSilencesRequest{}))
+			require.ErrorIs(t, err, tc.want)
 			require.Empty(t, logs.String())
 		})
 	}

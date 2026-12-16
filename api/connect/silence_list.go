@@ -43,7 +43,7 @@ func (api *API) ListSilences(ctx context.Context, request *connect.Request[silen
 	result := make([]*silencev3alpha.Silence, 0, len(stored))
 	for _, sil := range stored {
 		if err := ctx.Err(); err != nil {
-			return nil, normalizeContextError(ctx, err)
+			return nil, err
 		}
 		converted, err := silenceFromProto(sil, now)
 		if err != nil {
@@ -52,7 +52,7 @@ func (api *API) ListSilences(ctx context.Context, request *connect.Request[silen
 		result = append(result, converted)
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, normalizeContextError(ctx, err)
+		return nil, err
 	}
 	slices.SortFunc(result, compareSilences)
 	return connect.NewResponse(&silencev3alpha.ListSilencesResponse{

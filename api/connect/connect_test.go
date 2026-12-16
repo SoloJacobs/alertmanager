@@ -18,7 +18,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -43,71 +45,192 @@ import (
 	"github.com/prometheus/alertmanager/config"
 )
 
-func TestRPCLifecycleTermination(t *testing.T) {
+func TestUnaryDeadlines(t *testing.T) {
 	t.Parallel()
 
-	ctx, cancel := context.WithCancelCause(t.Context())
-	defer cancel(context.Canceled)
-	writer := &blockingDeadlineResponseWriter{
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	lifecycle := &rpcLifecycle{
-		cancel:       cancel,
-		writeTimeout: time.Second,
-		controller:   http.NewResponseController(writer),
-	}
-	done := make(chan struct{})
-	go func() {
-		lifecycle.terminate(context.DeadlineExceeded)
-		close(done)
-	}()
-	requireClosed(t, writer.entered, waitTimeout)
-	unlocked := lifecycle.mutex.TryLock()
-	if unlocked {
-		lifecycle.mutex.Unlock()
-	}
-	close(writer.release)
-	requireClosed(t, done, waitTimeout)
-	require.False(t, unlocked, "termination must hold the lifecycle mutex during controller updates")
-	require.False(t, writer.readDeadline.IsZero())
-	require.False(t, writer.writeDeadline.IsZero())
+	const timeout = 300 * time.Millisecond
 
-	lifecycle.stop()
-	readDeadline, writeDeadline := writer.readDeadline, writer.writeDeadline
-	lifecycle.terminate(context.Canceled)
-	require.Equal(t, readDeadline, writer.readDeadline)
-	require.Equal(t, writeDeadline, writer.writeDeadline)
-	require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded)
+	t.Run("ends an RPC whose client never reads the response at the timeout", func(t *testing.T) {
+		t.Parallel()
+
+		for _, transport := range nonReadingTransports {
+			t.Run(transport.name, func(t *testing.T) {
+				t.Parallel()
+
+				api := NewAPI(Options{UnaryTimeout: timeout})
+				// Far more than the socket buffers and the HTTP/2 window hold.
+				api.Update(&config.Config{Templates: []string{strings.Repeat("x", 16<<20)}})
+				srv := newTestServer(t, api.Handler(), true)
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+statusv3alphaconnect.StatusServiceGetStatusProcedure, http.NoBody)
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/proto")
+				// The repeated template would compress to a few kilobytes.
+				req.Header.Set("Accept-Encoding", "identity")
+
+				started := time.Now()
+				resp, err := transport.client(t).Do(req)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = resp.Body.Close() })
+				requireUnaryExpiredAndReleased(t, api)
+				elapsed := time.Since(started)
+				require.GreaterOrEqual(t, elapsed, timeout)
+				require.Less(t, elapsed, 2*timeout)
+			})
+		}
+	})
+
+	t.Run("ends an RPC whose client stalls the request at the timeout", func(t *testing.T) {
+		t.Parallel()
+
+		for _, transport := range testTransports {
+			t.Run(transport.name, func(t *testing.T) {
+				t.Parallel()
+
+				api := NewAPI(Options{UnaryTimeout: timeout})
+				api.Update(&config.Config{})
+				srv := newTestServer(t, api.Handler(), true)
+				reader, writer := io.Pipe()
+				t.Cleanup(func() { _ = writer.Close() })
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+statusv3alphaconnect.StatusServiceGetStatusProcedure, reader)
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/proto")
+
+				started := time.Now()
+				go func() {
+					if resp, err := transport.client(t, srv).Do(req); err == nil {
+						_ = resp.Body.Close()
+					}
+				}()
+				requireUnaryExpiredAndReleased(t, api)
+				require.GreaterOrEqual(t, time.Since(started), timeout)
+			})
+		}
+	})
+
+	t.Run("lets a shorter client deadline win", func(t *testing.T) {
+		t.Parallel()
+
+		for _, transport := range testTransports {
+			t.Run(transport.name, func(t *testing.T) {
+				t.Parallel()
+
+				peer := newBlockingPeer(t)
+				api := NewAPI(Options{Peer: peer, UnaryTimeout: time.Hour})
+				api.Update(&config.Config{})
+				srv := newTestServer(t, api.Handler(), true)
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+
+				_, err := statusv3alphaconnect.NewStatusServiceClient(transport.client(t, srv), srv.URL).GetStatus(ctx, connect.NewRequest(&statusv3alpha.GetStatusRequest{}))
+				require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(err))
+				labels := prometheus.Labels{"service": statusv3alphaconnect.StatusServiceName, "procedure": "GetStatus"}
+				observer := api.admission.metrics.unaryDuration.MustCurryWith(labels).WithLabelValues(connect.CodeDeadlineExceeded.String())
+				require.Eventually(t, func() bool {
+					return len(api.admission.unary) == 0 && sampleCount(t, observer) == 1
+				}, waitTimeout, pollInterval)
+				require.Zero(t, testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(labels)))
+			})
+		}
+	})
+
+	t.Run("leaves no deadline on a reused HTTP/1 connection", func(t *testing.T) {
+		t.Parallel()
+
+		api := NewAPI(Options{UnaryTimeout: timeout})
+		api.Update(&config.Config{})
+		srv := newTestServer(t, api.Handler(), false)
+		var conns, reused atomic.Int32
+		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			conns.Add(1)
+			if info.Reused {
+				reused.Add(1)
+			}
+		}})
+		client := statusv3alphaconnect.NewStatusServiceClient(srv.Client(), srv.URL)
+
+		_, err := client.GetStatus(ctx, connect.NewRequest(&statusv3alpha.GetStatusRequest{}))
+		require.NoError(t, err)
+		time.Sleep(2 * timeout)
+		_, err = client.GetStatus(ctx, connect.NewRequest(&statusv3alpha.GetStatusRequest{}))
+		require.NoError(t, err)
+		require.Equal(t, int32(2), conns.Load())
+		require.Equal(t, int32(1), reused.Load())
+	})
+
+	t.Run("sends and records handler errors with their codes", func(t *testing.T) {
+		t.Parallel()
+
+		tests := []struct {
+			name string
+			err  error
+			want connect.Code
+		}{
+			{name: "wrapped cancellation", err: fmt.Errorf("query: %w", context.Canceled), want: connect.CodeCanceled},
+			{name: "deadline", err: context.DeadlineExceeded, want: connect.CodeDeadlineExceeded},
+			{name: "coded context error", err: connect.NewError(connect.CodeInvalidArgument, context.Canceled), want: connect.CodeInvalidArgument},
+			{name: "uncoded", err: errors.New("failed"), want: connect.CodeUnknown},
+		}
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				api := NewAPI(Options{})
+				interceptor := connect.UnaryInterceptorFunc(func(connect.UnaryFunc) connect.UnaryFunc {
+					return func(context.Context, connect.AnyRequest) (connect.AnyResponse, error) {
+						return nil, tc.err
+					}
+				})
+				srv := newTestServer(t, api.Handler(connect.WithInterceptors(interceptor)), false)
+
+				_, err := statusv3alphaconnect.NewStatusServiceClient(srv.Client(), srv.URL).GetStatus(t.Context(), connect.NewRequest(&statusv3alpha.GetStatusRequest{}))
+				require.Equal(t, tc.want, connect.CodeOf(err))
+				observer := api.admission.metrics.unaryDuration.WithLabelValues(statusv3alphaconnect.StatusServiceName, "GetStatus", tc.want.String())
+				require.Equal(t, uint64(1), sampleCount(t, observer))
+			})
+		}
+	})
 }
 
-func TestRPCLifecycleReadDeadline(t *testing.T) {
-	t.Parallel()
+func sampleCount(t *testing.T, observer prometheus.Observer) uint64 {
+	t.Helper()
+	var metric dto.Metric
+	require.NoError(t, observer.(prometheus.Metric).Write(&metric))
+	return metric.GetHistogram().GetSampleCount()
+}
 
-	writer := &blockingDeadlineResponseWriter{
-		entered: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	lifecycle := &rpcLifecycle{controller: http.NewResponseController(writer)}
-	deadline := time.Now().Add(time.Minute)
-	done := make(chan struct{})
-	go func() {
-		lifecycle.setReadDeadline(deadline)
-		close(done)
-	}()
-	requireClosed(t, writer.entered, waitTimeout)
-	unlocked := lifecycle.mutex.TryLock()
-	if unlocked {
-		lifecycle.mutex.Unlock()
-	}
-	close(writer.release)
-	requireClosed(t, done, waitTimeout)
-	require.False(t, unlocked, "read deadline updates must hold the lifecycle mutex")
-	require.Equal(t, deadline, writer.readDeadline)
+var nonReadingTransports = []struct {
+	name   string
+	client func(t *testing.T) *http.Client
+}{
+	{name: "HTTP/1.1", client: func(t *testing.T) *http.Client {
+		var dialer net.Dialer
+		transport := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, network, addr)
+			if err == nil {
+				_ = conn.(*net.TCPConn).SetReadBuffer(4 << 10)
+			}
+			return conn, err
+		}}
+		t.Cleanup(transport.CloseIdleConnections)
+		return &http.Client{Transport: transport}
+	}},
+	{name: "h2", client: func(t *testing.T) *http.Client {
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		transport := &http.Transport{Protocols: protocols, HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: 1 << 10}}
+		t.Cleanup(transport.CloseIdleConnections)
+		return &http.Client{Transport: transport}
+	}},
+}
 
-	lifecycle.stop()
-	lifecycle.setReadDeadline(time.Time{})
-	require.Equal(t, deadline, writer.readDeadline)
+// requireUnaryExpiredAndReleased requires one GetStatus RPC counted as
+// exceeding the server's unary timeout and the unary capacity to be released.
+func requireUnaryExpiredAndReleased(t *testing.T, api *API) {
+	t.Helper()
+	labels := prometheus.Labels{"service": statusv3alphaconnect.StatusServiceName, "procedure": "GetStatus"}
+	require.Eventually(t, func() bool {
+		return len(api.admission.unary) == 0 && testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(labels)) == 1
+	}, waitTimeout, pollInterval)
 }
 
 func TestStreamDeadlines(t *testing.T) {
@@ -677,25 +800,6 @@ func TestRPCAdmission(t *testing.T) {
 		requireClosed(t, third, waitTimeout)
 	})
 
-	t.Run("bounds writes when terminating decoded unary RPCs", func(t *testing.T) {
-		t.Parallel()
-
-		ctx, cancel := context.WithCancelCause(t.Context())
-		writer := &deadlineResponseWriter{header: http.Header{}}
-		lifecycle := &rpcLifecycle{
-			cancel:       cancel,
-			writeTimeout: time.Second,
-			controller:   http.NewResponseController(writer),
-		}
-		lifecycle.decoded.Store(true)
-
-		started := time.Now()
-		lifecycle.terminate(context.DeadlineExceeded)
-		require.True(t, writer.readDeadline.IsZero())
-		require.True(t, writer.writeDeadline.After(started))
-		require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded)
-	})
-
 	t.Run("releases stream capacity after cancellation", func(t *testing.T) {
 		t.Parallel()
 
@@ -707,26 +811,7 @@ func TestRPCAdmission(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		require.Equal(t, connect.CodeCanceled, connect.CodeOf(wrapped(ctx, fakeStreamingConn{})))
-	})
-
-	t.Run("normalizes handler and lifecycle errors", func(t *testing.T) {
-		t.Parallel()
-
-		ctx := t.Context()
-		require.NoError(t, normalizeContextError(ctx, nil))
-		specific := connect.NewError(connect.CodeInvalidArgument, context.Canceled)
-		require.Same(t, specific, normalizeContextError(ctx, specific))
-		require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(normalizeContextError(ctx, context.DeadlineExceeded)))
-		require.Equal(t, connect.CodeCanceled, connect.CodeOf(normalizeContextError(ctx, context.Canceled)))
-
-		generic := errors.New("failed")
-		require.Same(t, generic, normalizeContextError(ctx, generic))
-		expired, cancel := context.WithCancelCause(ctx)
-		cancel(context.DeadlineExceeded)
-		require.NoError(t, normalizeContextError(expired, nil))
-		require.Same(t, specific, normalizeContextError(expired, specific))
-		require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(normalizeContextError(expired, generic)))
+		require.ErrorIs(t, wrapped(ctx, fakeStreamingConn{}), context.Canceled)
 	})
 
 	t.Run("panics on missing internal request state", func(t *testing.T) {
