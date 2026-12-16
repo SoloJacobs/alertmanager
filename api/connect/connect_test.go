@@ -724,23 +724,20 @@ func TestRPCAdmission(t *testing.T) {
 	t.Run("does not count parent deadlines as configured unary timeouts", func(t *testing.T) {
 		t.Parallel()
 
-		for _, timeout := range []time.Duration{0, time.Hour} {
-			t.Run(timeout.String(), func(t *testing.T) {
-				t.Parallel()
+		const timeout = 50 * time.Millisecond
+		api := NewAPI(Options{UnaryTimeout: timeout})
+		ctx, cancel := context.WithTimeout(t.Context(), timeout/5)
+		defer cancel()
+		request := httptest.NewRequestWithContext(ctx, http.MethodPost, statusv3alphaconnect.StatusServiceGetStatusProcedure, nil)
+		// The handler returns after the server deadline too.
+		handler := api.controlHandler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+			time.Sleep(2 * timeout)
+		}), connect.NewErrorWriter())
+		handler.ServeHTTP(httptest.NewRecorder(), request)
 
-				api := NewAPI(Options{UnaryTimeout: timeout})
-				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
-				defer cancel()
-				request := httptest.NewRequestWithContext(ctx, http.MethodPost, statusv3alphaconnect.StatusServiceGetStatusProcedure, nil)
-				handler := api.controlHandler(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-					<-r.Context().Done()
-				}), connect.NewErrorWriter())
-				handler.ServeHTTP(httptest.NewRecorder(), request)
-
-				labels := prometheus.Labels{"service": statusv3alphaconnect.StatusServiceName, "procedure": "GetStatus"}
-				require.Zero(t, testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(labels)))
-			})
-		}
+		labels := prometheus.Labels{"service": statusv3alphaconnect.StatusServiceName, "procedure": "GetStatus"}
+		require.Zero(t, testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(labels)))
 	})
 
 	t.Run("limits unary RPCs independently", func(t *testing.T) {

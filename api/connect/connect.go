@@ -688,6 +688,9 @@ func (api *API) controlHandler(next http.Handler, errorWriter *connect.ErrorWrit
 			var cancelTimeout context.CancelFunc
 			ctx, cancelTimeout = context.WithDeadline(ctx, deadline)
 			defer cancelTimeout()
+			// WithDeadline keeps an earlier parent deadline, which must not count.
+			inForce, _ := ctx.Deadline()
+			serverDeadline := inForce.Equal(deadline)
 			_ = controller.SetReadDeadline(deadline)
 			_ = controller.SetWriteDeadline(deadline)
 			// The end of the response, such as the final HTTP/1 chunk or the
@@ -697,9 +700,8 @@ func (api *API) controlHandler(next http.Handler, errorWriter *connect.ErrorWrit
 				_ = controller.SetReadDeadline(time.Time{})
 				_ = controller.SetWriteDeadline(time.Time{})
 			}()
-			// A parent deadline that expired first ends the RPC before this one.
 			defer func() {
-				if !time.Now().Before(deadline) {
+				if serverDeadline && !time.Now().Before(deadline) {
 					api.admission.metrics.unaryDeadlines.With(prometheus.Labels{"service": desc.service, "procedure": desc.procedure}).Inc()
 				}
 			}()
