@@ -118,11 +118,21 @@ func TestUnaryDeadlines(t *testing.T) {
 				api := NewAPI(Options{Peer: peer, UnaryTimeout: time.Hour})
 				api.Update(&config.Config{})
 				srv := newTestServer(t, api.Handler(), true)
-				ctx, cancel := context.WithTimeout(t.Context(), timeout)
-				defer cancel()
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+statusv3alphaconnect.StatusServiceGetStatusProcedure, http.NoBody)
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/proto")
+				// A client context deadline would also cancel the request at the
+				// same instant, so only the header carries the client deadline.
+				req.Header.Set("Connect-Timeout-Ms", strconv.Itoa(int(timeout.Milliseconds())))
 
-				_, err := statusv3alphaconnect.NewStatusServiceClient(transport.client(t, srv), srv.URL).GetStatus(ctx, connect.NewRequest(&statusv3alpha.GetStatusRequest{}))
-				require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(err))
+				resp, err := transport.client(t, srv).Do(req)
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				var body struct {
+					Code string `json:"code"`
+				}
+				require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+				require.Equal(t, connect.CodeDeadlineExceeded.String(), body.Code)
 				labels := prometheus.Labels{"service": statusv3alphaconnect.StatusServiceName, "procedure": "GetStatus"}
 				observer := api.admission.metrics.unaryDuration.MustCurryWith(labels).WithLabelValues(connect.CodeDeadlineExceeded.String())
 				require.Eventually(t, func() bool {
