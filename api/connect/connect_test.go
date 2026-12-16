@@ -14,14 +14,17 @@
 package apiconnect
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,6 +33,7 @@ import (
 	"connectrpc.com/grpcreflect"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 
 	silencev3alpha "github.com/prometheus/alertmanager/api/silence/v3alpha"
@@ -49,9 +53,9 @@ func TestRPCLifecycleTermination(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	lifecycle := &rpcLifecycle{
-		cancel:     cancel,
-		controller: http.NewResponseController(writer),
-		stream:     true,
+		cancel:       cancel,
+		writeTimeout: time.Second,
+		controller:   http.NewResponseController(writer),
 	}
 	done := make(chan struct{})
 	go func() {
@@ -106,15 +110,153 @@ func TestRPCLifecycleReadDeadline(t *testing.T) {
 	require.Equal(t, deadline, writer.readDeadline)
 }
 
-func TestRPCLifecycleStopsIdleTimer(t *testing.T) {
+func TestStreamDeadlines(t *testing.T) {
 	t.Parallel()
 
-	lifecycle := &rpcLifecycle{idleTimeout: time.Hour}
-	lifecycle.idleTimer = time.AfterFunc(time.Hour, func() {})
-	t.Cleanup(func() { lifecycle.idleTimer.Stop() })
-	lifecycle.stop()
-	lifecycle.touch()
-	require.False(t, lifecycle.idleTimer.Stop())
+	const idle = 300 * time.Millisecond
+	const reflectionInfo = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"
+
+	t.Run("ends a waiting Watch after the idle timeout", func(t *testing.T) {
+		t.Parallel()
+
+		transports := []struct {
+			name   string
+			client func(t *testing.T, srv *httptest.Server) *http.Client
+		}{
+			{name: "HTTP/1.1", client: func(_ *testing.T, srv *httptest.Server) *http.Client { return srv.Client() }},
+			{name: "h2", client: func(t *testing.T, _ *httptest.Server) *http.Client { return newH2CClient(t, 0) }},
+		}
+		for _, transport := range transports {
+			t.Run(transport.name, func(t *testing.T) {
+				t.Parallel()
+
+				api := NewAPI(Options{StreamIdleTimeout: idle})
+				srv := newTestServer(t, api.Handler(), true)
+
+				started := time.Now()
+				stream := grpchealth.NewClient(transport.client(t, srv), srv.URL).Watch(t.Context(), &grpchealth.CheckRequest{})
+				require.NoError(t, requireRecv(t, stream, waitTimeout).Err)
+				requireClosed(t, stream, waitTimeout)
+				require.GreaterOrEqual(t, time.Since(started), idle)
+				requireStreamDeadlineExceeded(t, api, grpchealth.HealthV1ServiceName, "Watch")
+			})
+		}
+	})
+
+	t.Run("ends a stream whose client stops sending after the idle timeout", func(t *testing.T) {
+		t.Parallel()
+
+		api := NewAPI(Options{StreamIdleTimeout: idle})
+		srv := newTestServer(t, api.Handler(), true)
+
+		started := time.Now()
+		writer, done := startRawStream(t, newH2CClient(t, 0), srv.URL+reflectionInfo, true)
+		// An incomplete message header, so the handler never receives a message.
+		_, err := writer.Write([]byte{0})
+		require.NoError(t, err)
+		requireClosed(t, done, waitTimeout)
+		require.GreaterOrEqual(t, time.Since(started), idle)
+		requireStreamDeadlineExceeded(t, api, grpcreflect.ReflectV1ServiceName, "ServerReflectionInfo")
+	})
+
+	t.Run("ends a stream whose client stops reading after the idle timeout", func(t *testing.T) {
+		t.Parallel()
+
+		api := NewAPI(Options{StreamIdleTimeout: idle})
+		srv := newTestServer(t, api.Handler(), true)
+		protocols := new(http.Protocols)
+		protocols.SetUnencryptedHTTP2(true)
+		// A small window blocks the handler in Send once the client stops
+		// reading.
+		transport := &http.Transport{Protocols: protocols, HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: 1 << 10}}
+		t.Cleanup(transport.CloseIdleConnections)
+
+		started := time.Now()
+		writer, _ := startRawStream(t, &http.Client{Transport: transport}, srv.URL+reflectionInfo, false)
+		// Framed ListServices requests, each answered with a few hundred bytes.
+		listServices := []byte{0, 0, 0, 0, 2, 0x3a, 0}
+		go func() { _, _ = writer.Write(bytes.Repeat(listServices, 1000)) }()
+		requireStreamDeadlineExceeded(t, api, grpcreflect.ReflectV1ServiceName, "ServerReflectionInfo")
+		require.GreaterOrEqual(t, time.Since(started), idle)
+	})
+
+	t.Run("ends a stream at the lifetime while messages keep flowing", func(t *testing.T) {
+		t.Parallel()
+
+		const lifetime = 3 * idle
+		api := NewAPI(Options{StreamIdleTimeout: idle, StreamLifetime: lifetime})
+		srv := newTestServer(t, api.Handler(), true)
+		stream := grpcreflect.NewClient(newH2CClient(t, 0), srv.URL).NewStream(t.Context())
+
+		started := time.Now()
+		var err error
+		for err == nil && time.Since(started) < waitTimeout {
+			_, err = stream.ListServices()
+			time.Sleep(idle / 6)
+		}
+		require.Error(t, err)
+		require.GreaterOrEqual(t, time.Since(started), lifetime)
+		requireStreamDeadlineExceeded(t, api, grpcreflect.ReflectV1ServiceName, "ServerReflectionInfo")
+	})
+
+	t.Run("leaves no deadline on a reused HTTP/1 connection", func(t *testing.T) {
+		t.Parallel()
+
+		api := NewAPI(Options{StreamIdleTimeout: idle})
+		api.Update(&config.Config{})
+		srv := newTestServer(t, api.Handler(), false)
+		var conns, reused atomic.Int32
+		ctx := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			conns.Add(1)
+			if info.Reused {
+				reused.Add(1)
+			}
+		}})
+
+		// The unknown service ends the stream before any message is sent,
+		// leaving only the deadline pushed at its start.
+		event := requireRecv(t, grpchealth.NewClient(srv.Client(), srv.URL).Watch(ctx, &grpchealth.CheckRequest{Service: "unknown"}), waitTimeout)
+		require.Equal(t, connect.CodeNotFound, connect.CodeOf(event.Err))
+		time.Sleep(2 * idle)
+		_, err := statusv3alphaconnect.NewStatusServiceClient(srv.Client(), srv.URL).GetStatus(ctx, connect.NewRequest(&statusv3alpha.GetStatusRequest{}))
+		require.NoError(t, err)
+		require.Equal(t, int32(2), conns.Load())
+		require.Equal(t, int32(1), reused.Load())
+	})
+}
+
+// startRawStream opens a gRPC stream to url whose request body is written
+// through the returned pipe. With read set, the response body is drained and
+// done is closed once it ends. Otherwise done is closed once the response
+// headers or an error arrived.
+func startRawStream(t *testing.T, client *http.Client, url string, read bool) (*io.PipeWriter, <-chan struct{}) {
+	t.Helper()
+	reader, writer := io.Pipe()
+	t.Cleanup(func() { _ = writer.Close() })
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, reader)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/grpc")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		resp, err := client.Do(req)
+		if err != nil || !read {
+			return
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}()
+	return writer, done
+}
+
+func requireStreamDeadlineExceeded(t *testing.T, api *API, service, procedure string) {
+	t.Helper()
+	observer := api.admission.metrics.streamLifetime.WithLabelValues(service, procedure, connect.CodeDeadlineExceeded.String())
+	require.Eventually(t, func() bool {
+		var metric dto.Metric
+		require.NoError(t, observer.(prometheus.Metric).Write(&metric))
+		return len(api.admission.streams) == 0 && metric.GetHistogram().GetSampleCount() == 1
+	}, waitTimeout, pollInterval)
 }
 
 func TestShutdown(t *testing.T) {
@@ -517,33 +659,6 @@ func TestRPCAdmission(t *testing.T) {
 		requireClosed(t, third, waitTimeout)
 	})
 
-	t.Run("bounds idle streams before the first message is decoded", func(t *testing.T) {
-		t.Parallel()
-
-		api := NewAPI(Options{StreamConcurrency: 1, StreamIdleTimeout: 500 * time.Millisecond, StreamLifetime: 2 * time.Second})
-		srv := newTestServer(t, api.Handler(), true)
-		client := newH2CClient(t, 2*time.Second)
-
-		reader, writer := io.Pipe()
-		t.Cleanup(func() { _ = writer.Close() })
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL+"/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", reader)
-		require.NoError(t, err)
-		req.Header.Set("Content-Type", "application/grpc")
-		done := make(chan struct{})
-		go func() {
-			resp, _ := client.Do(req)
-			if resp != nil {
-				_ = resp.Body.Close()
-			}
-			close(done)
-		}()
-		_, err = writer.Write([]byte{0})
-		require.NoError(t, err)
-		require.Eventually(t, func() bool { return len(api.admission.streams) == 1 }, waitTimeout, pollInterval)
-		requireClosed(t, done, 2*time.Second)
-		require.Eventually(t, func() bool { return len(api.admission.streams) == 0 }, waitTimeout, pollInterval)
-	})
-
 	t.Run("bounds writes when terminating decoded unary RPCs", func(t *testing.T) {
 		t.Parallel()
 
@@ -563,19 +678,6 @@ func TestRPCAdmission(t *testing.T) {
 		require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded)
 	})
 
-	t.Run("releases stream capacity after lifetime expiration", func(t *testing.T) {
-		t.Parallel()
-
-		api := NewAPI(Options{StreamConcurrency: 1, StreamLifetime: 10 * time.Millisecond})
-		wrapped := api.admission.WrapStreamingHandler(func(ctx context.Context, _ connect.StreamingHandlerConn) error {
-			<-ctx.Done()
-			return context.Cause(ctx)
-		})
-
-		require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(wrapped(t.Context(), fakeStreamingConn{})))
-		require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(wrapped(t.Context(), fakeStreamingConn{})))
-	})
-
 	t.Run("releases stream capacity after cancellation", func(t *testing.T) {
 		t.Parallel()
 
@@ -588,19 +690,6 @@ func TestRPCAdmission(t *testing.T) {
 		cancel()
 
 		require.Equal(t, connect.CodeCanceled, connect.CodeOf(wrapped(ctx, fakeStreamingConn{})))
-	})
-
-	t.Run("releases stream capacity after idle expiration", func(t *testing.T) {
-		t.Parallel()
-
-		api := NewAPI(Options{StreamConcurrency: 1, StreamIdleTimeout: 10 * time.Millisecond, StreamLifetime: time.Second})
-		wrapped := api.admission.WrapStreamingHandler(func(ctx context.Context, _ connect.StreamingHandlerConn) error {
-			<-ctx.Done()
-			return context.Cause(ctx)
-		})
-
-		require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(wrapped(t.Context(), fakeStreamingConn{})))
-		require.Equal(t, connect.CodeDeadlineExceeded, connect.CodeOf(wrapped(t.Context(), fakeStreamingConn{})))
 	})
 
 	t.Run("normalizes handler and lifecycle errors", func(t *testing.T) {
