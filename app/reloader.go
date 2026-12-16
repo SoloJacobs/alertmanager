@@ -240,11 +240,9 @@ func (r *reloader) reload(conf *config.Config) error {
 	newInhibitor.WaitForLoading()
 	r.inhibitor.Store(newInhibitor)
 
-	// Next, start the dispatcher and wait for it to load before swapping
-	// the dispatcher pointer. This ensures that the API doesn't see the new
-	// dispatcher before it finishes populating the aggrGroups.
-	go newDispatcher.Run(r.startTime.Add(r.dispatchStartDelay))
-	newDispatcher.WaitForLoading()
+	// Run returns once the dispatcher has populated its aggrGroups, so the
+	// API never sees a dispatcher that is still loading.
+	newDispatcher.Run(r.startTime.Add(r.dispatchStartDelay))
 	r.dispatcher.Store(newDispatcher)
 
 	return nil

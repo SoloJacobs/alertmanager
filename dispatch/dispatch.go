@@ -211,13 +211,13 @@ func NewDispatcher(
 	return disp
 }
 
-// Run starts dispatching alerts incoming via the updates channel.
+// Run loads the alerts present at the time of the call, starts the background
+// goroutines that dispatch alerts arriving later, and returns. It must not be
+// called concurrently with Stop.
 func (d *Dispatcher) Run(dispatchStartTime time.Time) {
 	if !d.state.CompareAndSwap(DispatcherStateUnknown, DispatcherStateWaitingToStart) {
 		return
 	}
-	d.finished.Add(1)
-	defer d.finished.Done()
 
 	d.logger.Debug("preparing to start", "startTime", dispatchStartTime)
 	d.startTimer = time.NewTimer(time.Until(dispatchStartTime))
@@ -235,11 +235,12 @@ func (d *Dispatcher) Run(dispatchStartTime time.Time) {
 }
 
 func (d *Dispatcher) run(its []provider.AlertIterator) {
-	defer func() {
+	d.finished.Go(func() {
+		<-d.ctx.Done()
 		for _, it := range its {
 			it.Close()
 		}
-	}()
+	})
 
 	// Start maintenance goroutine
 	d.finished.Go(func() {
@@ -315,7 +316,6 @@ func (d *Dispatcher) run(its []provider.AlertIterator) {
 			}
 		})
 	}
-	<-d.ctx.Done()
 }
 
 func (d *Dispatcher) routeAlert(ctx context.Context, alrt *alert.Alert) {
