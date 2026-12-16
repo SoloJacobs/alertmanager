@@ -214,9 +214,8 @@ type API struct {
 	readMaxBytes    int
 	sendMaxBytes    int
 	maxRequestBytes int64
-	// Every RPC context is canceled together with shutdown, so Shutdown
-	// reaches in-flight RPCs without tracking them.
-	shutdown    context.Context
+	// Every RPC context is canceled together with running.
+	running     context.Context
 	stopAllRPCs context.CancelFunc
 
 	configSnapshot atomic.Pointer[string]
@@ -239,7 +238,7 @@ func NewAPI(opts Options) *API {
 		sendMaxBytes:    effective.sendMaxBytes,
 		maxRequestBytes: effective.maxRequestBodyBytes,
 	}
-	api.shutdown, api.stopAllRPCs = context.WithCancel(context.Background())
+	api.running, api.stopAllRPCs = context.WithCancel(context.Background())
 	api.services = api.serviceDescriptors()
 	var requests []proto.Message
 	for _, service := range api.services {
@@ -350,7 +349,6 @@ type rpcLifecycle struct {
 	mutex        sync.Mutex
 	finished     bool
 	decoded      atomic.Bool
-	observed     atomic.Bool
 }
 
 func (l *rpcLifecycle) terminate(cause error) {
@@ -394,10 +392,10 @@ type streamStateContextKey struct{}
 // HTTP/2 only an expired write deadline cancels the request, on HTTP/1 only
 // an expired read deadline does.
 type streamState struct {
-	started    time.Time
-	controller *http.ResponseController
-	idle       time.Duration
-	lifetime   time.Time
+	started     time.Time
+	controller  *http.ResponseController
+	idle        time.Duration
+	lifetimeEnd time.Time
 	// Unix nanoseconds of the last pushed deadline. Bidirectional handlers may
 	// send and receive on different goroutines.
 	deadline atomic.Int64
@@ -405,7 +403,7 @@ type streamState struct {
 }
 
 func (s *streamState) push(now time.Time) {
-	deadline := s.lifetime
+	deadline := s.lifetimeEnd
 	if s.idle > 0 && (deadline.IsZero() || now.Add(s.idle).Before(deadline)) {
 		deadline = now.Add(s.idle)
 	}
@@ -430,7 +428,7 @@ func (s *streamState) clear() {
 
 func (s *streamState) expired(now time.Time) bool {
 	last := s.deadline.Load()
-	return (last != 0 && now.UnixNano() >= last) || (!s.lifetime.IsZero() && !now.Before(s.lifetime))
+	return (last != 0 && now.UnixNano() >= last) || (!s.lifetimeEnd.IsZero() && !now.Before(s.lifetimeEnd))
 }
 
 type deadlineConn struct {
@@ -599,7 +597,6 @@ func (i *admissionInterceptor) WrapUnary(next connect.UnaryFunc) connect.UnaryFu
 		err = normalizeContextError(ctx, err)
 		i.observe(desc, state.started, err)
 		state.observed.Store(true)
-		state.lifecycle.observed.Store(true)
 		return response, err
 	}
 }
@@ -648,8 +645,8 @@ func (i *admissionInterceptor) streamContext(ctx context.Context, controller *ht
 	state := &streamState{started: time.Now(), controller: controller, idle: i.streamIdleTimeout}
 	cancel := context.CancelFunc(func() {})
 	if i.streamLifetime > 0 {
-		state.lifetime = state.started.Add(i.streamLifetime)
-		ctx, cancel = context.WithDeadline(ctx, state.lifetime)
+		state.lifetimeEnd = state.started.Add(i.streamLifetime)
+		ctx, cancel = context.WithDeadline(ctx, state.lifetimeEnd)
 	}
 	state.push(state.started)
 	return context.WithValue(ctx, streamStateContextKey{}, state), state, cancel
@@ -735,7 +732,7 @@ func (api *API) controlHandler(next http.Handler, errorWriter *connect.ErrorWrit
 			writeConnectError(w, r, errorWriter, connect.NewError(connect.CodeUnimplemented, errors.New("unknown Connect procedure")))
 			return
 		}
-		if api.shutdown.Err() != nil {
+		if api.running.Err() != nil {
 			writeConnectError(w, r, errorWriter, connect.NewError(connect.CodeUnavailable, errors.New("connect API is shutting down")))
 			return
 		}
@@ -751,7 +748,7 @@ func (api *API) controlHandler(next http.Handler, errorWriter *connect.ErrorWrit
 		// context that is already done.
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
-		defer context.AfterFunc(api.shutdown, cancel)()
+		defer context.AfterFunc(api.running, cancel)()
 
 		controller := http.NewResponseController(w)
 		if desc.streamType != connect.StreamTypeUnary {

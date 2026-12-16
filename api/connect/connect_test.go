@@ -119,14 +119,7 @@ func TestStreamDeadlines(t *testing.T) {
 	t.Run("ends a waiting Watch after the idle timeout", func(t *testing.T) {
 		t.Parallel()
 
-		transports := []struct {
-			name   string
-			client func(t *testing.T, srv *httptest.Server) *http.Client
-		}{
-			{name: "HTTP/1.1", client: func(_ *testing.T, srv *httptest.Server) *http.Client { return srv.Client() }},
-			{name: "h2", client: func(t *testing.T, _ *httptest.Server) *http.Client { return newH2CClient(t, 0) }},
-		}
-		for _, transport := range transports {
+		for _, transport := range testTransports {
 			t.Run(transport.name, func(t *testing.T) {
 				t.Parallel()
 
@@ -138,9 +131,30 @@ func TestStreamDeadlines(t *testing.T) {
 				require.NoError(t, requireRecv(t, stream, waitTimeout).Err)
 				requireClosed(t, stream, waitTimeout)
 				require.GreaterOrEqual(t, time.Since(started), idle)
-				requireStreamDeadlineExceeded(t, api, grpchealth.HealthV1ServiceName, "Watch")
+				requireStreamExpiredAndReleased(t, api, grpchealth.HealthV1ServiceName, "Watch")
 			})
 		}
+	})
+
+	t.Run("ends a waiting Watch at the lifetime without connection deadlines", func(t *testing.T) {
+		t.Parallel()
+
+		api := NewAPI(Options{StreamLifetime: idle})
+		// A connect+json envelope around an empty CheckRequest.
+		request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/"+grpchealth.HealthV1ServiceName+"/Watch", bytes.NewReader([]byte{0, 0, 0, 0, 2, '{', '}'}))
+		request.Header.Set("Content-Type", "application/connect+json")
+		done := make(chan struct{})
+
+		started := time.Now()
+		// A ResponseRecorder supports no deadlines, so only the context can end
+		// the handler.
+		go func() {
+			defer close(done)
+			api.Handler().ServeHTTP(httptest.NewRecorder(), request)
+		}()
+		requireClosed(t, done, waitTimeout)
+		require.GreaterOrEqual(t, time.Since(started), idle)
+		requireStreamExpiredAndReleased(t, api, grpchealth.HealthV1ServiceName, "Watch")
 	})
 
 	t.Run("ends a stream whose client stops sending after the idle timeout", func(t *testing.T) {
@@ -156,7 +170,7 @@ func TestStreamDeadlines(t *testing.T) {
 		require.NoError(t, err)
 		requireClosed(t, done, waitTimeout)
 		require.GreaterOrEqual(t, time.Since(started), idle)
-		requireStreamDeadlineExceeded(t, api, grpcreflect.ReflectV1ServiceName, "ServerReflectionInfo")
+		requireStreamExpiredAndReleased(t, api, grpcreflect.ReflectV1ServiceName, "ServerReflectionInfo")
 	})
 
 	t.Run("ends a stream whose client stops reading after the idle timeout", func(t *testing.T) {
@@ -176,7 +190,7 @@ func TestStreamDeadlines(t *testing.T) {
 		// Framed ListServices requests, each answered with a few hundred bytes.
 		listServices := []byte{0, 0, 0, 0, 2, 0x3a, 0}
 		go func() { _, _ = writer.Write(bytes.Repeat(listServices, 1000)) }()
-		requireStreamDeadlineExceeded(t, api, grpcreflect.ReflectV1ServiceName, "ServerReflectionInfo")
+		requireStreamExpiredAndReleased(t, api, grpcreflect.ReflectV1ServiceName, "ServerReflectionInfo")
 		require.GreaterOrEqual(t, time.Since(started), idle)
 	})
 
@@ -196,7 +210,7 @@ func TestStreamDeadlines(t *testing.T) {
 		}
 		require.Error(t, err)
 		require.GreaterOrEqual(t, time.Since(started), lifetime)
-		requireStreamDeadlineExceeded(t, api, grpcreflect.ReflectV1ServiceName, "ServerReflectionInfo")
+		requireStreamExpiredAndReleased(t, api, grpcreflect.ReflectV1ServiceName, "ServerReflectionInfo")
 	})
 
 	t.Run("leaves no deadline on a reused HTTP/1 connection", func(t *testing.T) {
@@ -249,7 +263,17 @@ func startRawStream(t *testing.T, client *http.Client, url string, read bool) (*
 	return writer, done
 }
 
-func requireStreamDeadlineExceeded(t *testing.T, api *API, service, procedure string) {
+var testTransports = []struct {
+	name   string
+	client func(t *testing.T, srv *httptest.Server) *http.Client
+}{
+	{name: "HTTP/1.1", client: func(_ *testing.T, srv *httptest.Server) *http.Client { return srv.Client() }},
+	{name: "h2", client: func(t *testing.T, _ *httptest.Server) *http.Client { return newH2CClient(t, 0) }},
+}
+
+// requireStreamExpiredAndReleased requires one deadline_exceeded stream
+// observation and the stream capacity to be released.
+func requireStreamExpiredAndReleased(t *testing.T, api *API, service, procedure string) {
 	t.Helper()
 	observer := api.admission.metrics.streamLifetime.WithLabelValues(service, procedure, connect.CodeDeadlineExceeded.String())
 	require.Eventually(t, func() bool {
@@ -262,14 +286,7 @@ func requireStreamDeadlineExceeded(t *testing.T, api *API, service, procedure st
 func TestShutdown(t *testing.T) {
 	t.Parallel()
 
-	transports := []struct {
-		name   string
-		client func(t *testing.T, srv *httptest.Server) *http.Client
-	}{
-		{name: "HTTP/1.1", client: func(_ *testing.T, srv *httptest.Server) *http.Client { return srv.Client() }},
-		{name: "h2", client: func(t *testing.T, _ *httptest.Server) *http.Client { return newH2CClient(t, 0) }},
-	}
-	for _, transport := range transports {
+	for _, transport := range testTransports {
 		t.Run(transport.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -322,10 +339,11 @@ func TestShutdown(t *testing.T) {
 				client := transport.client(t, srv)
 				api.Shutdown()
 
+				rejected := []connect.Code{connect.CodeUnavailable, connect.CodeCanceled}
 				_, err := statusv3alphaconnect.NewStatusServiceClient(client, srv.URL).GetStatus(t.Context(), connect.NewRequest(&statusv3alpha.GetStatusRequest{}))
-				require.Contains(t, []connect.Code{connect.CodeUnavailable, connect.CodeCanceled}, connect.CodeOf(err))
+				require.Contains(t, rejected, connect.CodeOf(err))
 				event := requireRecv(t, grpchealth.NewClient(client, srv.URL).Watch(t.Context(), &grpchealth.CheckRequest{}), waitTimeout)
-				require.Contains(t, []connect.Code{connect.CodeUnavailable, connect.CodeCanceled}, connect.CodeOf(event.Err))
+				require.Contains(t, rejected, connect.CodeOf(event.Err))
 			})
 		})
 	}
