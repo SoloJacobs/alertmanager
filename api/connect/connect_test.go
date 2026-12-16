@@ -117,6 +117,78 @@ func TestRPCLifecycleStopsIdleTimer(t *testing.T) {
 	require.False(t, lifecycle.idleTimer.Stop())
 }
 
+func TestShutdown(t *testing.T) {
+	t.Parallel()
+
+	transports := []struct {
+		name   string
+		client func(t *testing.T, srv *httptest.Server) *http.Client
+	}{
+		{name: "HTTP/1.1", client: func(_ *testing.T, srv *httptest.Server) *http.Client { return srv.Client() }},
+		{name: "h2", client: func(t *testing.T, _ *httptest.Server) *http.Client { return newH2CClient(t, 0) }},
+	}
+	for _, transport := range transports {
+		t.Run(transport.name, func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("ends waiting streams and in-flight unary RPCs", func(t *testing.T) {
+				t.Parallel()
+
+				peer := newBlockingPeer(t)
+				api := NewAPI(Options{Peer: peer})
+				api.Update(&config.Config{})
+				srv := newTestServer(t, api.Handler(), true)
+				client := transport.client(t, srv)
+
+				stream := grpchealth.NewClient(client, srv.URL).Watch(t.Context(), &grpchealth.CheckRequest{})
+				require.NoError(t, requireRecv(t, stream, waitTimeout).Err)
+
+				unary := make(chan error, 1)
+				go func() {
+					_, err := statusv3alphaconnect.NewStatusServiceClient(client, srv.URL).GetStatus(t.Context(), connect.NewRequest(&statusv3alpha.GetStatusRequest{}))
+					unary <- err
+				}()
+				requireClosed(t, peer.entered, waitTimeout)
+
+				api.Shutdown()
+				require.Equal(t, connect.CodeCanceled, connect.CodeOf(requireRecv(t, unary, waitTimeout)))
+				// Watch ends cleanly on cancellation. An error here means
+				// Shutdown broke the connection instead.
+			drain:
+				for ended := time.After(waitTimeout); ; {
+					select {
+					case event, ok := <-stream:
+						if !ok {
+							break drain
+						}
+						require.NoError(t, event.Err)
+					case <-ended:
+						t.Fatal("stream did not end after Shutdown")
+					}
+				}
+				require.Eventually(t, func() bool {
+					return len(api.admission.unary) == 0 && len(api.admission.streams) == 0
+				}, waitTimeout, pollInterval)
+			})
+
+			t.Run("rejects RPCs arriving afterwards", func(t *testing.T) {
+				t.Parallel()
+
+				api := NewAPI(Options{})
+				api.Update(&config.Config{})
+				srv := newTestServer(t, api.Handler(), true)
+				client := transport.client(t, srv)
+				api.Shutdown()
+
+				_, err := statusv3alphaconnect.NewStatusServiceClient(client, srv.URL).GetStatus(t.Context(), connect.NewRequest(&statusv3alpha.GetStatusRequest{}))
+				require.Contains(t, []connect.Code{connect.CodeUnavailable, connect.CodeCanceled}, connect.CodeOf(err))
+				event := requireRecv(t, grpchealth.NewClient(client, srv.URL).Watch(t.Context(), &grpchealth.CheckRequest{}), waitTimeout)
+				require.Contains(t, []connect.Code{connect.CodeUnavailable, connect.CodeCanceled}, connect.CodeOf(event.Err))
+			})
+		})
+	}
+}
+
 func TestConnectAPI(t *testing.T) {
 	t.Parallel()
 

@@ -214,9 +214,10 @@ type API struct {
 	readMaxBytes    int
 	sendMaxBytes    int
 	maxRequestBytes int64
-	activeMutex     sync.Mutex
-	activeRPCs      map[*rpcLifecycle]struct{}
-	draining        atomic.Bool
+	// Every RPC context is canceled together with shutdown, so Shutdown
+	// reaches in-flight RPCs without tracking them.
+	shutdown    context.Context
+	stopAllRPCs context.CancelFunc
 
 	configSnapshot atomic.Pointer[string]
 }
@@ -237,8 +238,8 @@ func NewAPI(opts Options) *API {
 		readMaxBytes:    effective.readMaxBytes,
 		sendMaxBytes:    effective.sendMaxBytes,
 		maxRequestBytes: effective.maxRequestBodyBytes,
-		activeRPCs:      make(map[*rpcLifecycle]struct{}),
 	}
+	api.shutdown, api.stopAllRPCs = context.WithCancel(context.Background())
 	api.services = api.serviceDescriptors()
 	var requests []proto.Message
 	for _, service := range api.services {
@@ -660,34 +661,12 @@ func (i *admissionInterceptor) WrapStreamingHandler(next connect.StreamingHandle
 	}
 }
 
-func (api *API) registerRPC(lifecycle *rpcLifecycle) bool {
-	api.activeMutex.Lock()
-	defer api.activeMutex.Unlock()
-	if api.draining.Load() {
-		return false
-	}
-	api.activeRPCs[lifecycle] = struct{}{}
-	return true
-}
-
-func (api *API) unregisterRPC(lifecycle *rpcLifecycle) {
-	api.activeMutex.Lock()
-	delete(api.activeRPCs, lifecycle)
-	api.activeMutex.Unlock()
-}
-
-// Shutdown rejects new RPCs and cancels active RPCs.
+// Shutdown rejects new RPCs and cancels the context of every active RPC. It
+// leaves connections alone, so a handler that ignores cancellation, such as
+// one blocked reading from a stalled client, runs until the HTTP server
+// closes its connection.
 func (api *API) Shutdown() {
-	api.draining.Store(true)
-	api.activeMutex.Lock()
-	active := make([]*rpcLifecycle, 0, len(api.activeRPCs))
-	for lifecycle := range api.activeRPCs {
-		active = append(active, lifecycle)
-	}
-	api.activeMutex.Unlock()
-	for _, lifecycle := range active {
-		lifecycle.terminate(context.Canceled)
-	}
+	api.stopAllRPCs()
 }
 
 // Update swaps in the currently loaded configuration. It is safe for
@@ -739,7 +718,7 @@ func (api *API) controlHandler(next http.Handler, errorWriter *connect.ErrorWrit
 			writeConnectError(w, r, errorWriter, connect.NewError(connect.CodeUnimplemented, errors.New("unknown Connect procedure")))
 			return
 		}
-		if api.draining.Load() {
+		if api.shutdown.Err() != nil {
 			writeConnectError(w, r, errorWriter, connect.NewError(connect.CodeUnavailable, errors.New("connect API is shutting down")))
 			return
 		}
@@ -750,21 +729,21 @@ func (api *API) controlHandler(next http.Handler, errorWriter *connect.ErrorWrit
 		}
 		defer release()
 
+		// An RPC that passes the check above while Shutdown runs is
+		// canceled right away, because AfterFunc fires immediately on a
+		// context that is already done.
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		defer context.AfterFunc(api.shutdown, cancel)()
+
 		controller := http.NewResponseController(w)
 		var lifecycle *rpcLifecycle
 		var cleanup func()
-		ctx := r.Context()
 		if desc.streamType == connect.StreamTypeUnary {
 			ctx, lifecycle, cleanup = api.admission.unaryContext(ctx, controller)
 		} else {
 			ctx, lifecycle, cleanup = api.admission.streamContext(ctx, controller)
 		}
-		if !api.registerRPC(lifecycle) {
-			cleanup()
-			writeConnectError(w, r, errorWriter, connect.NewError(connect.CodeUnavailable, errors.New("connect API is shutting down")))
-			return
-		}
-		defer api.unregisterRPC(lifecycle)
 		defer cleanup()
 
 		if desc.streamType != connect.StreamTypeUnary {
