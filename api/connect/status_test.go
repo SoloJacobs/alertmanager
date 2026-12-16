@@ -154,10 +154,9 @@ func TestStatusService(t *testing.T) {
 			require.Error(t, err)
 			require.Less(t, time.Since(started), 500*time.Millisecond)
 		}
-		labels := prometheus.Labels{"service": statusv3alphaconnect.StatusServiceName, "procedure": "GetStatus"}
 		// The client can fail before the handler returns and counts.
 		require.Eventually(t, func() bool {
-			return testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(labels)) == 2
+			return testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(getStatusLabels)) == 2
 		}, waitTimeout, pollInterval)
 		require.Eventually(t, func() bool { return peer.calls.Load() == 1 }, time.Second, pollInterval)
 	})

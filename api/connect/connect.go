@@ -340,12 +340,25 @@ func (api *API) serviceDescriptors() []serviceDescriptor {
 	)
 }
 
+// setConnDeadlines sets both the read and the write deadline. On HTTP/2 only
+// an expired write deadline cancels the request, on HTTP/1 only an expired
+// read deadline does.
+func setConnDeadlines(controller *http.ResponseController, deadline time.Time) {
+	_ = controller.SetReadDeadline(deadline)
+	_ = controller.SetWriteDeadline(deadline)
+}
+
+// clearConnDeadlines must run before the handler returns. The end of the
+// response, such as the final HTTP/1 chunk or the HTTP/2 trailers, is written
+// by net/http after that, and a deadline about to expire would cut it off.
+func clearConnDeadlines(controller *http.ResponseController) {
+	setConnDeadlines(controller, time.Time{})
+}
+
 type streamStateContextKey struct{}
 
 // streamState enforces the idle timeout and the lifetime of a stream with
-// connection deadlines. Both the read and the write deadline are pushed: on
-// HTTP/2 only an expired write deadline cancels the request, on HTTP/1 only
-// an expired read deadline does.
+// connection deadlines.
 type streamState struct {
 	started     time.Time
 	controller  *http.ResponseController
@@ -366,19 +379,14 @@ func (s *streamState) push(now time.Time) {
 		return
 	}
 	s.deadline.Store(deadline.UnixNano())
-	_ = s.controller.SetReadDeadline(deadline)
-	_ = s.controller.SetWriteDeadline(deadline)
+	setConnDeadlines(s.controller, deadline)
 }
 
-// The handler clears the deadlines before it returns. The end of the response,
-// such as the final HTTP/1 chunk or the HTTP/2 trailers, is written by net/http
-// after that, and a pushed deadline about to expire would cut it off.
 func (s *streamState) clear() {
 	if s.deadline.Load() == 0 {
 		return
 	}
-	_ = s.controller.SetReadDeadline(time.Time{})
-	_ = s.controller.SetWriteDeadline(time.Time{})
+	clearConnDeadlines(s.controller)
 }
 
 func (s *streamState) expired(now time.Time) bool {
@@ -519,8 +527,8 @@ func (i *admissionInterceptor) observeStream(desc procedureDescriptor, state *st
 	state.observed.Store(true)
 }
 
-// internalError returns context errors unchanged, connect-go sends them as
-// canceled or deadline_exceeded.
+// internalError returns context errors unchanged because connect-go sends them
+// as canceled or deadline_exceeded.
 func internalError(ctx context.Context, logger *slog.Logger, message string, cause error) error {
 	if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
 		return cause
@@ -691,15 +699,8 @@ func (api *API) controlHandler(next http.Handler, errorWriter *connect.ErrorWrit
 			// WithDeadline keeps an earlier parent deadline, which must not count.
 			inForce, _ := ctx.Deadline()
 			serverDeadline := inForce.Equal(deadline)
-			_ = controller.SetReadDeadline(deadline)
-			_ = controller.SetWriteDeadline(deadline)
-			// The end of the response, such as the final HTTP/1 chunk or the
-			// HTTP/2 trailers, is written by net/http after the handler
-			// returns, and a deadline about to expire would cut it off.
-			defer func() {
-				_ = controller.SetReadDeadline(time.Time{})
-				_ = controller.SetWriteDeadline(time.Time{})
-			}()
+			setConnDeadlines(controller, deadline)
+			defer clearConnDeadlines(controller)
 			defer func() {
 				if serverDeadline && !time.Now().Before(deadline) {
 					api.admission.metrics.unaryDeadlines.With(prometheus.Labels{"service": desc.service, "procedure": desc.procedure}).Inc()

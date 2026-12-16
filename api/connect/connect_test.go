@@ -133,12 +133,11 @@ func TestUnaryDeadlines(t *testing.T) {
 				}
 				require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
 				require.Equal(t, connect.CodeDeadlineExceeded.String(), body.Code)
-				labels := prometheus.Labels{"service": statusv3alphaconnect.StatusServiceName, "procedure": "GetStatus"}
-				observer := api.admission.metrics.unaryDuration.MustCurryWith(labels).WithLabelValues(connect.CodeDeadlineExceeded.String())
+				observer := api.admission.metrics.unaryDuration.MustCurryWith(getStatusLabels).WithLabelValues(connect.CodeDeadlineExceeded.String())
 				require.Eventually(t, func() bool {
 					return len(api.admission.unary) == 0 && sampleCount(t, observer) == 1
 				}, waitTimeout, pollInterval)
-				require.Zero(t, testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(labels)))
+				require.Zero(t, testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(getStatusLabels)))
 			})
 		}
 	})
@@ -225,11 +224,9 @@ var nonReadingTransports = []struct {
 		return &http.Client{Transport: transport}
 	}},
 	{name: "h2", client: func(t *testing.T) *http.Client {
-		protocols := new(http.Protocols)
-		protocols.SetUnencryptedHTTP2(true)
-		transport := &http.Transport{Protocols: protocols, HTTP2: &http.HTTP2Config{MaxReceiveBufferPerStream: 1 << 10}}
-		t.Cleanup(transport.CloseIdleConnections)
-		return &http.Client{Transport: transport}
+		client := newH2CClient(t, 0)
+		client.Transport.(*http.Transport).HTTP2 = &http.HTTP2Config{MaxReceiveBufferPerStream: 1 << 10}
+		return client
 	}},
 }
 
@@ -237,9 +234,8 @@ var nonReadingTransports = []struct {
 // exceeding the server's unary timeout and the unary capacity to be released.
 func requireUnaryExpiredAndReleased(t *testing.T, api *API) {
 	t.Helper()
-	labels := prometheus.Labels{"service": statusv3alphaconnect.StatusServiceName, "procedure": "GetStatus"}
 	require.Eventually(t, func() bool {
-		return len(api.admission.unary) == 0 && testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(labels)) == 1
+		return len(api.admission.unary) == 0 && testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(getStatusLabels)) == 1
 	}, waitTimeout, pollInterval)
 }
 
@@ -736,8 +732,7 @@ func TestRPCAdmission(t *testing.T) {
 		}), connect.NewErrorWriter())
 		handler.ServeHTTP(httptest.NewRecorder(), request)
 
-		labels := prometheus.Labels{"service": statusv3alphaconnect.StatusServiceName, "procedure": "GetStatus"}
-		require.Zero(t, testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(labels)))
+		require.Zero(t, testutil.ToFloat64(api.admission.metrics.unaryDeadlines.With(getStatusLabels)))
 	})
 
 	t.Run("limits unary RPCs independently", func(t *testing.T) {

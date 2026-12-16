@@ -322,9 +322,9 @@ func TestListSilencesContextErrors(t *testing.T) {
 	t.Parallel()
 	// connect-go sends both as their own codes.
 	for _, tc := range []struct {
-		name string
-		done func(context.Context) context.Context
-		want error
+		name         string
+		endedContext func(context.Context) context.Context
+		want         error
 	}{
 		{"canceled", func(ctx context.Context) context.Context {
 			ctx, cancel := context.WithCancel(ctx)
@@ -342,7 +342,7 @@ func TestListSilencesContextErrors(t *testing.T) {
 			api := newSilenceListAPI(t)
 			var logs bytes.Buffer
 			api.logger = slog.New(slog.NewTextHandler(&logs, nil))
-			_, err := api.ListSilences(tc.done(t.Context()), connect.NewRequest(&silencev3alpha.ListSilencesRequest{}))
+			_, err := api.ListSilences(tc.endedContext(t.Context()), connect.NewRequest(&silencev3alpha.ListSilencesRequest{}))
 			require.ErrorIs(t, err, tc.want)
 			require.Empty(t, logs.String())
 		})
