@@ -810,25 +810,12 @@ func TestRPCAdmission(t *testing.T) {
 		requireClosed(t, third, waitTimeout)
 	})
 
-	t.Run("releases stream capacity after cancellation", func(t *testing.T) {
-		t.Parallel()
-
-		api := NewAPI(Options{StreamConcurrency: 1})
-		wrapped := api.admission.WrapStreamingHandler(func(ctx context.Context, _ connect.StreamingHandlerConn) error {
-			<-ctx.Done()
-			return context.Cause(ctx)
-		})
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-
-		require.ErrorIs(t, wrapped(ctx, fakeStreamingConn{}), context.Canceled)
-	})
-
 	t.Run("panics on missing internal request state", func(t *testing.T) {
 		t.Parallel()
 
 		admission := &admissionInterceptor{procedures: map[string]procedureDescriptor{}}
 		require.PanicsWithValue(t, "missing Connect procedure descriptor for /missing", func() { admission.descriptor("/missing") })
 		require.PanicsWithValue(t, "missing Connect unary request state", func() { unaryRequestStateFromContext(t.Context()) })
+		require.PanicsWithValue(t, "missing Connect stream state", func() { streamStateFromContext(t.Context()) })
 	})
 }

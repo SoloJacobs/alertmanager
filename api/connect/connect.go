@@ -362,7 +362,7 @@ func (s *streamState) push(now time.Time) {
 	if s.idle > 0 && (deadline.IsZero() || now.Add(s.idle).Before(deadline)) {
 		deadline = now.Add(s.idle)
 	}
-	if deadline.IsZero() || s.controller == nil {
+	if deadline.IsZero() {
 		return
 	}
 	s.deadline.Store(deadline.UnixNano())
@@ -383,7 +383,15 @@ func (s *streamState) clear() {
 
 func (s *streamState) expired(now time.Time) bool {
 	last := s.deadline.Load()
-	return (last != 0 && now.UnixNano() >= last) || (!s.lifetimeEnd.IsZero() && !now.Before(s.lifetimeEnd))
+	return last != 0 && now.UnixNano() >= last
+}
+
+func streamStateFromContext(ctx context.Context) *streamState {
+	state, ok := ctx.Value(streamStateContextKey{}).(*streamState)
+	if !ok || state == nil {
+		panic("missing Connect stream state")
+	}
+	return state
 }
 
 type deadlineConn struct {
@@ -573,18 +581,8 @@ func (i *admissionInterceptor) streamContext(ctx context.Context, controller *ht
 func (i *admissionInterceptor) WrapStreamingHandler(next connect.StreamingHandlerFunc) connect.StreamingHandlerFunc {
 	return func(ctx context.Context, conn connect.StreamingHandlerConn) error {
 		desc := i.descriptor(conn.Spec().Procedure)
-		state, ok := ctx.Value(streamStateContextKey{}).(*streamState)
-		if !ok {
-			release, err := i.enter(desc)
-			if err != nil {
-				return err
-			}
-			defer release()
-			var cancel context.CancelFunc
-			ctx, state, cancel = i.streamContext(ctx, nil)
-			defer cancel()
-		}
-		if state.idle > 0 && state.controller != nil {
+		state := streamStateFromContext(ctx)
+		if state.idle > 0 {
 			conn = &deadlineConn{StreamingHandlerConn: conn, state: state}
 		}
 		err := next(ctx, conn)

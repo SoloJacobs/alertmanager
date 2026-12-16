@@ -21,8 +21,6 @@ import (
 	"testing"
 	"time"
 
-	"connectrpc.com/connect"
-
 	"github.com/prometheus/alertmanager/cluster"
 )
 
@@ -91,18 +89,6 @@ type flushOnlyResponseWriter struct {
 func (w flushOnlyResponseWriter) Flush() {
 	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }
-
-type fakeStreamingConn struct{}
-
-func (fakeStreamingConn) Spec() connect.Spec {
-	return connect.Spec{Procedure: "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo", StreamType: connect.StreamTypeBidi}
-}
-func (fakeStreamingConn) Peer() connect.Peer           { return connect.Peer{} }
-func (fakeStreamingConn) Receive(any) error            { return nil }
-func (fakeStreamingConn) RequestHeader() http.Header   { return http.Header{} }
-func (fakeStreamingConn) Send(any) error               { return nil }
-func (fakeStreamingConn) ResponseHeader() http.Header  { return http.Header{} }
-func (fakeStreamingConn) ResponseTrailer() http.Header { return http.Header{} }
 
 // newTestServer starts an httptest.Server for handler and closes it when the
 // test ends. With h2c set, the server also accepts unencrypted HTTP/2, which
