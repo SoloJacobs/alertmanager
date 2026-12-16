@@ -211,10 +211,10 @@ func NewDispatcher(
 	return disp
 }
 
-// Run loads the alerts present at the time of the call, starts the background
-// goroutines that dispatch alerts arriving later, and returns. It must not be
-// called concurrently with Stop.
-func (d *Dispatcher) Run(dispatchStartTime time.Time) {
+// Start loads the alerts present at the time of the call, starts the
+// background goroutines that dispatch alerts arriving later, and returns. It
+// must not be called concurrently with Stop.
+func (d *Dispatcher) Start(dispatchStartTime time.Time) {
 	if !d.state.CompareAndSwap(DispatcherStateUnknown, DispatcherStateWaitingToStart) {
 		return
 	}
